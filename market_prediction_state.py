@@ -26,13 +26,14 @@ from extra_function import fix_pivot_labels
 # ─────────────────────────────────────────────
 
 parser = argparse.ArgumentParser(description="ML Prediction Server for MetaTrader 5")
-parser.add_argument("--terminal", default = "C:\\Program Files\\MetaTrader 5_1\\terminal64.exe", required=False,  help="Full path to terminal64.exe  e.g. C:\\Program Files\\MetaTrader 5\\terminal64.exe")
+parser.add_argument("--terminal", default = "C:\\Program Files\\HFM MetaTrader 5\\terminal64.exe", required=False,  help="Full path to terminal64.exe  e.g. C:\\Program Files\\MetaTrader 5\\terminal64.exe")
 parser.add_argument("--symbol", default = "XAUUSD247c", required=False,  help="Trading symbol to fetch data for  e.g. XAUUSD")
 parser.add_argument("--n-prev", type=int, default=2, help="Number of previous time steps to include as features  (default: 2)")
 parser.add_argument("--port",   type=int, default=3457, help="Port for the Flask server  (default: 5000)")
 parser.add_argument("--retrain-interval", type=int, default=(60), help="Minutes between automatic retrains  (default: 1 day)")
 parser.add_argument("--model", default="rf", choices=["et", "rf", "hgb", "gb", "logit"],
                     help="classifier to train (default et = ExtraTrees, best profit in walk-forward comparison)")
+parser.add_argument("--n_jobs", type=int, default=3, help="Number of parallel jobs for model training  (default: 3)")
 parser.add_argument("--features", default="raw", choices=["engineered", "raw"],
                     help="engineered = stationary returns/ratios computed server-side (recommended); raw = legacy raw-price features from the request")
 args = parser.parse_args()   
@@ -191,7 +192,7 @@ def make_model(name):
     name = (name or "et").lower()
     if name == "rf":
         return RandomForestClassifier(n_estimators=400, class_weight="balanced",
-                                      random_state=42, n_jobs=6, verbose= 1)
+                                      random_state=42, n_jobs=args.n_jobs, verbose= 1)
     if name == "hgb":
         return HistGradientBoostingClassifier(random_state=42, max_iter=300, learning_rate=0.08)
     if name == "gb":
@@ -200,7 +201,7 @@ def make_model(name):
         return make_pipeline(StandardScaler(),
                              LogisticRegression(max_iter=1000, class_weight="balanced"))
     return ExtraTreesClassifier(n_estimators=400, class_weight="balanced",
-                                random_state=45, n_jobs=3, verbose= 1)
+                                random_state=45, n_jobs=args.n_jobs, verbose= 1)
 
 
 def build_predict_row(symbol, feats):
