@@ -30,7 +30,7 @@ parser.add_argument("--terminal", default = "C:\\Program Files\\HFM MetaTrader 5
 parser.add_argument("--symbol", default = "XAUUSD247c", required=False,  help="Trading symbol to fetch data for  e.g. XAUUSD")
 parser.add_argument("--n_prev", type=int, default=4, help="Number of previous time steps to include as features  (default: 2)")
 parser.add_argument("--port",   type=int, default=3457, help="Port for the Flask server  (default: 5000)")
-parser.add_argument("--retrain-interval", type=int, default=(15), help="Minutes between automatic retrains  (default: 15 mins)")
+parser.add_argument("--retrain-interval", type=int, default=(60), help="Minutes between automatic retrains  (default: 60 mins)")
 parser.add_argument("--model", default="rf", choices=["et", "rf", "hgb", "gb", "logit"],
                     help="classifier to train (default et = ExtraTrees, best profit in walk-forward comparison)")
 parser.add_argument("--n_jobs", type=int, default=3, help="Number of parallel jobs for model training  (default: 3)")
@@ -73,7 +73,7 @@ training_error       = None          # last error message, if any
 import MetaTrader5 as mt5
 import pandas as pd
 
-def fetch_rates(symbol, timeframe, count=250000):
+def fetch_rates(symbol, timeframe, count=300000):
     """Pull rates from MT5 and return a tidy DataFrame."""
     rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, count)
     
@@ -243,10 +243,10 @@ def _run_training():
 
         labeler = RobustPriceLabelerV3(
             atr_period      = 14,
-            zigzag_atr_mult = 2,
-            hold_bars       = 2,
-            min_streak      = 2,
-            target_hold_pct = 2,
+            zigzag_atr_mult = 0.5,
+            hold_bars       = 1,
+            min_streak      =1,
+            target_hold_pct = 0.001,
         )
         df = labeler.label(df)
                 
