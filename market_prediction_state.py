@@ -28,9 +28,9 @@ from extra_function import fix_pivot_labels
 parser = argparse.ArgumentParser(description="ML Prediction Server for MetaTrader 5")
 parser.add_argument("--terminal", default = "C:\\Program Files\\HFM MetaTrader 5\\terminal64.exe", required=False,  help="Full path to terminal64.exe  e.g. C:\\Program Files\\MetaTrader 5\\terminal64.exe")
 parser.add_argument("--symbol", default = "XAUUSD247c", required=False,  help="Trading symbol to fetch data for  e.g. XAUUSD")
-parser.add_argument("--n-prev", type=int, default=2, help="Number of previous time steps to include as features  (default: 2)")
+parser.add_argument("--n_prev", type=int, default=4, help="Number of previous time steps to include as features  (default: 2)")
 parser.add_argument("--port",   type=int, default=3457, help="Port for the Flask server  (default: 5000)")
-parser.add_argument("--retrain-interval", type=int, default=(60), help="Minutes between automatic retrains  (default: 1 day)")
+parser.add_argument("--retrain-interval", type=int, default=(15), help="Minutes between automatic retrains  (default: 15 mins)")
 parser.add_argument("--model", default="rf", choices=["et", "rf", "hgb", "gb", "logit"],
                     help="classifier to train (default et = ExtraTrees, best profit in walk-forward comparison)")
 parser.add_argument("--n_jobs", type=int, default=3, help="Number of parallel jobs for model training  (default: 3)")
@@ -73,7 +73,7 @@ training_error       = None          # last error message, if any
 import MetaTrader5 as mt5
 import pandas as pd
 
-def fetch_rates(symbol, timeframe, count=400000):
+def fetch_rates(symbol, timeframe, count=250000):
     """Pull rates from MT5 and return a tidy DataFrame."""
     rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, count)
     
@@ -95,12 +95,12 @@ def fetch_rates(symbol, timeframe, count=400000):
     #df["time"] = pd.to_datetime(df["time"], unit="s")
     return df.set_index("time")
 
-def build_lagged_data(symbol, n_prev=2):
+def build_lagged_data(symbol, n_prev=args.n_prev):
     if not mt5.initialize(args.terminal):
         raise RuntimeError(f"MT5 initialize() failed: {mt5.last_error()}")
     
     # Fetch 1‑hour data (adjust count as needed)
-    df = fetch_rates(symbol, mt5.TIMEFRAME_M15).reset_index()
+    df = fetch_rates(symbol, mt5.TIMEFRAME_M1).reset_index()
 
     # Ensure chronological order
     df = df.sort_values("time")
