@@ -4,8 +4,10 @@ import time
 from datetime import datetime, timedelta
 
 from sklearn.metrics import confusion_matrix, classification_report, accuracy_score
-from sklearn.ensemble import (RandomForestClassifier, ExtraTreesClassifier,
-                              GradientBoostingClassifier, HistGradientBoostingClassifier)
+from sklearn.ensemble import (RandomForestClassifier as SklearnRandomForestClassifier,
+                              ExtraTreesClassifier,
+                              GradientBoostingClassifier,
+                              HistGradientBoostingClassifier)
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -16,27 +18,47 @@ import pandas as pd
 from flask_cors import CORS
 import MetaTrader5 as mt5
 from extra_function import RobustPriceLabelerV3, engineer_features, plot_signals, predict_and_plot_signals
-from extra_function import RobustPriceLabelerV4, RobustPriceLabelerV5, label_optimal_positions, evaluate_labels, engineer_features
+from extra_function import RobustPriceLabelerV4, RobustPriceLabelerV5, label_optimal_positions, evaluate_labels
 from imblearn.under_sampling import RandomUnderSampler
-
 from extra_function import fix_pivot_labels
 
 # ─────────────────────────────────────────────
-# Parse CLI arguments — no more input() prompts
+# RFX (chriskuchar/RFX) GPU Random Forest Import
 # ─────────────────────────────────────────────
+try:
+    import rfx as rf
+    RFX_AVAILABLE = True
+    RFX_CUDA_ENABLED = bool(getattr(rf, "__cuda_enabled__", False))
+    print(f">>> RFX v{rf.__version__} loaded | CUDA enabled: {RFX_CUDA_ENABLED} <<<")
+except ImportError:
+    rf = None
+    RFX_AVAILABLE = False
+    RFX_CUDA_ENABLED = False
+    print(">>> RFX (rfx-ml) not found. Falling back to scikit-learn RandomForestClassifier. <<<")
 
-parser = argparse.ArgumentParser(description="ML Prediction Server for MetaTrader 5")
-parser.add_argument("--terminal", default = "C:\\Program Files\\HFM MetaTrader 5\\terminal64.exe", required=False,  help="Full path to terminal64.exe  e.g. C:\\Program Files\\MetaTrader 5\\terminal64.exe")
-parser.add_argument("--symbol", default = "XAUUSD247c", required=False,  help="Trading symbol to fetch data for  e.g. XAUUSD")
-parser.add_argument("--n_prev", type=int, default=4, help="Number of previous time steps to include as features  (default: 2)")
-parser.add_argument("--port",   type=int, default=3457, help="Port for the Flask server  (default: 5000)")
-parser.add_argument("--retrain-interval", type=int, default=(60), help="Minutes between automatic retrains  (default: 60 mins)")
+# ─────────────────────────────────────────────
+# Parse CLI arguments
+# ─────────────────────────────────────────────
+parser = argparse.ArgumentParser(description="ML Prediction Server for MetaTrader 5 (RFX GPU Accelerated)")
+parser.add_argument("--terminal", default="C:\\Program Files\\MetaTrader 5\\terminal64.exe", required=False,
+                    help="Full path to terminal64.exe e.g. C:\\Program Files\\MetaTrader 5\\terminal64.exe")
+parser.add_argument("--symbol", default="XAUUSDc", required=False,
+                    help="Trading symbol to fetch data for e.g. XAUUSD")
+parser.add_argument("--n_prev", type=int, default=4,
+                    help="Number of previous time steps to include as features (default: 4)")
+parser.add_argument("--port", type=int, default=3457,
+                    help="Port for the Flask server (default: 3457)")
+parser.add_argument("--retrain-interval", type=int, default=30,
+                    help="Minutes between automatic retrains (default: 30 mins)")
 parser.add_argument("--model", default="rf", choices=["et", "rf", "hgb", "gb", "logit"],
-                    help="classifier to train (default et = ExtraTrees, best profit in walk-forward comparison)")
-parser.add_argument("--n_jobs", type=int, default=3, help="Number of parallel jobs for model training  (default: 3)")
+                    help="Classifier to train (default rf = RFX GPU RandomForest)")
+parser.add_argument("--n_jobs", type=int, default=15,
+                    help="Number of parallel CPU threads (default: 15)")
+parser.add_argument("--ntree", type=int, default=300,
+                    help="Number of trees for RFX/ensemble models (default: 300 for 8GB VRAM)")
 parser.add_argument("--features", default="raw", choices=["engineered", "raw"],
-                    help="engineered = stationary returns/ratios computed server-side (recommended); raw = legacy raw-price features from the request")
-args = parser.parse_args()   
+                    help="engineered = stationary returns/ratios; raw = legacy raw-price features")
+args = parser.parse_args()
 
 # ─────────────────────────────────────────────
 # App & globals
@@ -48,7 +70,7 @@ print("MetaTrader5 package author: ", mt5.__author__)
 print("MetaTrader5 package version: ", mt5.__version__)
 
 main_col = ['open', 'high', 'low', 'close', 'volume']
-time_col = ['hour','minute','day', 'month', 'day_of_week','a_price']
+time_col = ['hour', 'minute', 'day', 'month', 'day_of_week', 'a_price']
 
 n = args.n_prev
 
@@ -62,66 +84,52 @@ print(FEATURE_NAMES)
 
 # ── Shared training state (all access protected by a lock) ──
 _model_lock          = threading.Lock()
-model                = None          # active model served to /predict
+model                = None                 # active model served to /predict
 active_features      = list(FEATURE_NAMES)  # feature columns the active model expects
 training_in_progress = False
-last_trained_at      = None          # datetime of last successful train
-next_train_at        = None          # datetime of next scheduled train
-training_error       = None          # last error message, if any
+last_trained_at      = None                 # datetime of last successful train
+next_train_at        = None                 # datetime of next scheduled train
+training_error       = None                 # last error message, if any
 
 
-import MetaTrader5 as mt5
-import pandas as pd
-
-def fetch_rates(symbol, timeframe, count=300000):
+def fetch_rates(symbol, timeframe, count=1000000):
     """Pull rates from MT5 and return a tidy DataFrame."""
     rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, count)
-    
+
     if rates is None:
         raise ValueError(f"MT5 returned None for {symbol}. Error: {mt5.last_error()}")
-    
+
     df = pd.DataFrame(rates)
-    
-    # ── Debug: show what columns MT5 actually gave us ──────────────────────
     print(f"Available columns: {list(df.columns)}")
-    
-    # ── Grab volume column whatever it is called ────────────────────────────
+
     vol_col = next((c for c in df.columns if "volume" in c.lower()), None)
     if vol_col is None:
         raise KeyError(f"No volume column found among: {list(df.columns)}")
-    
+
     df = df[["time", "open", "high", "low", "close", vol_col]].astype(np.float32)
     df.rename(columns={vol_col: "volume"}, inplace=True)
-    #df["time"] = pd.to_datetime(df["time"], unit="s")
     return df.set_index("time")
+
 
 def build_lagged_data(symbol, n_prev=args.n_prev):
     if not mt5.initialize(args.terminal):
         raise RuntimeError(f"MT5 initialize() failed: {mt5.last_error()}")
-    
-    # Fetch 1‑hour data (adjust count as needed)
-    df = fetch_rates(symbol, mt5.TIMEFRAME_M1).reset_index()
 
-    # Ensure chronological order
+    df = fetch_rates(symbol, mt5.TIMEFRAME_M1).reset_index()
     df = df.sort_values("time")
 
     price_cols = ["open", "high", "low", "close", "volume"]
 
-    # Create lagged features for each price column
     for lag in range(1, n_prev + 1):
         for col in price_cols:
             df[f"{col}_lag{lag}"] = df[col].shift(lag)
 
-    # Drop rows where any lag is NaN (first n_prev rows)
     df = df.dropna()
-
-    # Keep current bar columns (open, high, low, close, volume) as they are
-    # (we do NOT drop them)
     return df.reset_index(drop=True)
 
 
 # ─────────────────────────────────────────────
-# Engineered (stationary) feature pipeline — mirrors walkforward_sim.py
+# Engineered (stationary) feature pipeline
 # ─────────────────────────────────────────────
 ENG_FEATURES = [
     "ret1", "ret3", "ret6", "ret12", "ret24", "rng", "body", "upwick", "lowick",
@@ -138,7 +146,6 @@ def add_calendar(df):
     df["hour"] = t.dt.hour
     df["minute"] = t.dt.minute
     df["day_of_week"] = t.dt.dayofweek
-
     return df
 
 
@@ -187,12 +194,33 @@ def add_engineered_features(df):
 
 
 def make_model(name):
-    """Classifier factory. Default 'et' (ExtraTrees) — best profit/PF in the
-    walk-forward model comparison."""
-    name = (name or "et").lower()
+    """Classifier factory using chriskuchar/RFX on GPU when name == 'rf'."""
+    name = (name or "rf").lower()
     if name == "rf":
-        return RandomForestClassifier(n_estimators=400, class_weight="balanced",
-                                      random_state=42, n_jobs=args.n_jobs, verbose= 1)
+        if RFX_AVAILABLE:
+            print(f">>> Instantiating RFX RandomForestClassifier (use_gpu={RFX_CUDA_ENABLED}, ntree={args.ntree}) <<<")
+            return rf.RandomForestClassifier(
+                ntree=args.ntree,
+                mtry=0,                       # 0 = auto sqrt(n_features)
+                minndsize=1,
+                nodesize=5,
+                iseed=42,
+                compute_proximity=False,      # Disabled to save 8GB RTX 4060 VRAM
+                compute_importance=True,
+                compute_local_importance=False,
+                use_gpu=RFX_CUDA_ENABLED,     # Uses RTX 4060 CUDA kernels if compiled with CUDA
+                batch_size=0,                 # 0 = auto-scale GPU batch size to available VRAM
+                n_threads_cpu=args.n_jobs,
+                show_progress=True,
+            )
+        else:
+            return SklearnRandomForestClassifier(
+                n_estimators=args.ntree,
+                class_weight="balanced",
+                random_state=42,
+                n_jobs=args.n_jobs,
+                verbose=1,
+            )
     if name == "hgb":
         return HistGradientBoostingClassifier(random_state=42, max_iter=300, learning_rate=0.08)
     if name == "gb":
@@ -200,15 +228,15 @@ def make_model(name):
     if name == "logit":
         return make_pipeline(StandardScaler(),
                              LogisticRegression(max_iter=1000, class_weight="balanced"))
-    return ExtraTreesClassifier(n_estimators=400, class_weight="balanced",
-                                random_state=45, n_jobs=args.n_jobs, verbose= 1)
+    return ExtraTreesClassifier(n_estimators=args.ntree, class_weight="balanced",
+                                random_state=45, n_jobs=args.n_jobs, verbose=1)
 
 
 def build_predict_row(symbol, feats):
     """Compute the engineered feature vector for the latest bar, server-side."""
     try:
-        #df = build_multi_tf(symbol, bars=400)
-        pass
+        df = fetch_rates(symbol, mt5.TIMEFRAME_M1, count=400).reset_index()
+        df = engineer_features(df)
     except Exception as e:
         print(f"build_predict_row: fetch failed: {e}")
         return None
@@ -217,49 +245,43 @@ def build_predict_row(symbol, feats):
     df = df[feats].replace([np.inf, -np.inf], np.nan).dropna()
     if len(df) == 0:
         return None
-    return df.iloc[-1].values.astype(float)
+    return np.ascontiguousarray(df.iloc[-1].values, dtype=np.float32)
 
 
 # ─────────────────────────────────────────────
 # Core training routine (runs in bg thread)
 # ─────────────────────────────────────────────
 def _run_training():
-    """Fetch latest market data, label, train a fresh RF model, swap it in."""
+    """Fetch latest market data, label, train a fresh RFX GPU model, swap it in."""
     global model, training_in_progress, last_trained_at, training_error
 
     print(f"\n[{datetime.now():%H:%M:%S}] ── Starting training run ──")
 
     try:
-        # ── Fetch & merge multi-timeframe data ──────────────────────────────
         df = build_lagged_data(args.symbol)
         print(f"  Multi-TF merge complete: {len(df):,} rows, {len(df.columns)} columns")
 
-        # ── Calendar features ───────────────────────
         df = engineer_features(df)
-
-        
-        # ── Labelling ───────────────────────────────
-        
 
         labeler = RobustPriceLabelerV3(
             atr_period      = 14,
             zigzag_atr_mult = 0.5,
             hold_bars       = 1,
-            min_streak      =1,
+            min_streak      = 1,
             target_hold_pct = 0.001,
         )
         df = labeler.label(df)
-                
-        # ── Feature set (engineered = stationary returns/ratios) ─────
+
         global active_features
         if args.features == 'engineered':
             df, feats = add_engineered_features(df)
         else:
             feats = list(FEATURE_NAMES)
-        
-        # ── Train / test split ──────────────────────
-        X = df[feats].values
-        y = df['label'].values
+
+        # Ensure clean finite values and contiguous float32 / int32 arrays for RFX C++/CUDA
+        df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=feats + ['label'])
+        X = np.ascontiguousarray(df[feats].values, dtype=np.float32)
+        y = np.ascontiguousarray(df['label'].values, dtype=np.int32)
         del df
 
         X_train, X_test, y_train, y_test = train_test_split(
@@ -267,20 +289,33 @@ def _run_training():
         )
         del X, y
 
-        # ── Fit new model (default ExtraTrees — best in walk-forward test) ──
+        # RFX relies on balanced sampling rather than sklearn's class_weight string
+        if args.model == "rf" and RFX_AVAILABLE:
+            rus = RandomUnderSampler(random_state=42)
+            X_train, y_train = rus.fit_resample(X_train, y_train)
+            X_train = np.ascontiguousarray(X_train, dtype=np.float32)
+            y_train = np.ascontiguousarray(y_train, dtype=np.int32)
+            print(f"  Balanced training set for RFX: {len(X_train):,} samples")
+
+        # Fit new model
         new_model = make_model(args.model)
         new_model.fit(X_train, y_train)
+
+        if args.model == "rf" and RFX_AVAILABLE:
+            oob_err = new_model.get_oob_error()
+            print(f"  RFX OOB Error: {oob_err:.4f} | OOB Accuracy: {1.0 - oob_err:.4f}")
+
         del X_train, y_train
 
-        # ── Evaluate ────────────────────────────────
-        y_pred   = new_model.predict(X_test)
+        # Evaluate on holdout test split
+        y_pred = np.asarray(new_model.predict(X_test), dtype=np.int32)
         accuracy = accuracy_score(y_test, y_pred)
-        print(f"  Accuracy: {accuracy:.4f}")
+        print(f"  Test Accuracy: {accuracy:.4f}")
         print(f"  Confusion Matrix:\n{confusion_matrix(y_test, y_pred)}")
         print(f"  Classification Report:\n{classification_report(y_test, y_pred)}")
         del X_test, y_test, y_pred
 
-        # ── Swap in the new model atomically ────────
+        # Swap in the new model atomically
         with _model_lock:
             model           = new_model
             active_features = feats
@@ -310,19 +345,14 @@ def _training_scheduler(interval_minutes: int):
     global training_in_progress, next_train_at
 
     while True:
-        # Mark training as in-progress and compute next window
         with _model_lock:
             training_in_progress = True
             next_train_at = datetime.now() + timedelta(minutes=interval_minutes)
 
-        # Run training synchronously inside this scheduler thread so we don't
-        # pile up overlapping train jobs; the scheduler sleeps until done, then
-        # waits for the remaining slot time before firing again.
         train_start = time.monotonic()
         _run_training()
         elapsed = time.monotonic() - train_start
 
-        # Sleep for whatever is left of the interval
         sleep_secs = max(0, interval_minutes * 60 - elapsed)
         next_wakeup = datetime.now() + timedelta(seconds=sleep_secs)
         with _model_lock:
@@ -355,20 +385,13 @@ def init_mt5():
 # ─────────────────────────────────────────────
 @app.route('/predict', methods=['GET'])
 def predict():
-    """Return 0 (Hold), 1 (Buy), or 2 (Sell).
-
-    In 'engineered' mode the server ignores the request payload and computes the
-    stationary feature vector for the latest bar itself (from live MT5 data),
-    because those features need a window of history. In 'raw' mode it reads the
-    legacy raw-price features from the request query string.
-    """
+    """Return 0 (Hold), 1 (Buy), or 2 (Sell)."""
     try:
         with _model_lock:
-            current_model = model   # grab a local ref while holding lock
+            current_model = model
             feats         = active_features
 
         if current_model is None:
-            # First train still running — stay neutral
             print("Prediction requested but model not ready yet — returning Hold (0)")
             return "0", 200
 
@@ -377,7 +400,7 @@ def predict():
             if row is None:
                 print("Predict: could not build engineered feature row — Hold (0)")
                 return "0", 200
-            arr = row.reshape(1, -1)
+            arr = np.ascontiguousarray(row.reshape(1, -1), dtype=np.float32)
         else:
             features = []
             for name in feats:
@@ -390,9 +413,12 @@ def predict():
                 except ValueError:
                     print(f"Invalid value for feature '{name}' — returning Hold (0)")
                     return "0", 200
-            arr = np.array(features).reshape(1, -1)
+            arr = np.ascontiguousarray(np.array(features, dtype=np.float32).reshape(1, -1))
 
         prediction = current_model.predict(arr)[0]
+        if hasattr(prediction, "item"):
+            prediction = prediction.item()
+
         label_map  = {0: "Hold", 1: "Buy", 2: "Sell"}
         print(f"Prediction: {int(prediction)} ({label_map.get(int(prediction), '?')})  [{args.features}/{args.model}]")
         return str(int(prediction)), 200
@@ -404,12 +430,6 @@ def predict():
 
 @app.route('/training/status', methods=['GET'])
 def training_status():
-    """
-    Returns current training state and schedule.
-
-    Example curl:
-        curl http://localhost:5000/training/status
-    """
     with _model_lock:
         in_progress  = training_in_progress
         last_at      = last_trained_at
@@ -418,8 +438,6 @@ def training_status():
         last_err     = training_error
 
     now = datetime.now()
-
-    # Time remaining until next retrain (only meaningful when not training)
     if next_at and not in_progress:
         remaining_secs = max(0, (next_at - now).total_seconds())
         remaining_str  = str(timedelta(seconds=int(remaining_secs)))
@@ -442,23 +460,27 @@ def training_status():
 def health():
     with _model_lock:
         ready = model is not None
-    return jsonify({"status": "healthy", "model_loaded": ready}), 200
+    return jsonify({
+        "status": "healthy",
+        "model_loaded": ready,
+        "rfx_available": RFX_AVAILABLE,
+        "rfx_cuda_enabled": RFX_CUDA_ENABLED
+    }), 200
 
 
 @app.route('/model', methods=['GET'])
 def model_info():
-    """Active model / feature configuration — lets the EA HUD show what is
-    actually serving predictions."""
     with _model_lock:
         ready = model is not None
         feats = list(active_features)
         last_at = last_trained_at
     return jsonify({
-        "model"        : args.model,
-        "features"     : args.features,
-        "feature_count": len(feats),
-        "model_ready"  : ready,
-        "symbol"       : args.symbol,
+        "model"          : args.model,
+        "backend"        : "rfx-gpu" if (args.model == "rf" and RFX_CUDA_ENABLED) else ("rfx-cpu" if (args.model == "rf" and RFX_AVAILABLE) else "sklearn"),
+        "features"       : args.features,
+        "feature_count"  : len(feats),
+        "model_ready"    : ready,
+        "symbol"         : args.symbol,
         "last_trained_at": last_at.strftime("%Y-%m-%d %H:%M:%S") if last_at else None,
     }), 200
 
@@ -473,104 +495,24 @@ def test():
 # ─────────────────────────────────────────────
 if __name__ == '__main__':
     print("=" * 60)
-    print("  ML Prediction Server — starting up")
+    print("  ML Prediction Server — RFX Integration")
     print(f"  Symbol   : {args.symbol}")
-    print(f"  Model    : {args.model}")
+    print(f"  Model    : {args.model} (RFX CUDA: {RFX_CUDA_ENABLED})")
     print(f"  Features : {args.features}")
     print(f"  Terminal : {args.terminal}")
     print(f"  Port     : {args.port}")
     print(f"  Retrain  : every {args.retrain_interval} minutes")
     print("=" * 60)
 
-    # 1. Connect to MT5 once
     init_mt5()
 
-    # 2. Start the background training scheduler as a daemon thread
     scheduler = threading.Thread(
         target=_training_scheduler,
         args=(args.retrain_interval,),
-        daemon=True,      # dies automatically when the main process exits
+        daemon=True,
         name="TrainingScheduler"
     )
     scheduler.start()
     print(f"Background training scheduler started (interval: {args.retrain_interval} min)")
 
-    # 3. Run Flask  (first model will be ready in ~5-6 min; /predict returns 503 until then)
     app.run(host='0.0.0.0', port=args.port, debug=False)
-
-
-"""
-Further information to needed
-# ── 1. Basic server check ─────────────────────────────────────────────────
-curl http://localhost:5000/test
-
-# Expected: Server is running!
-
-
-# ── 2. Health check ───────────────────────────────────────────────────────
-curl http://localhost:5000/health
-
-# Expected (model loaded):   {"model_loaded":true,"status":"healthy"}
-# Expected (still training): {"model_loaded":false,"status":"healthy"}
-
-
-# ── 3. Training status ────────────────────────────────────────────────────
-curl http://localhost:5000/training/status
-
-# While idle — expected:
-# {
-#   "training_in_progress": false,
-#   "model_ready": true,
-#   "last_trained_at": "2026-03-22 14:03:11",
-#   "next_train_at":   "2026-03-22 14:33:11",
-#   "time_until_retrain": "0:24:47",
-#   "retrain_interval_mins": 30,
-#   "last_error": null
-# }
-
-# While retraining — expected:
-# {
-#   "training_in_progress": true,
-#   "model_ready": true,
-#   "last_trained_at": "2026-03-22 14:03:11",
-#   "next_train_at":   "2026-03-22 14:33:11",
-#   "time_until_retrain": "N/A — training in progress",
-#   "retrain_interval_mins": 30,
-#   "last_error": null
-# }
-
-
-# ── 4. Predict — full 19-feature set (H1 + H4 + D1 multi-timeframe) ──────
-# curl "http://localhost:5000/predict?open=3024.50&high=3027.80&low=3022.10&close=3026.40&volume=1823\
-# &open_4h=3020.00&high_4h=3030.00&low_4h=3015.00&close_4h=3025.00&volume_4h=7200\
-# &open_1d=3000.00&high_1d=3050.00&low_1d=2990.00&close_1d=3026.00&volume_1d=50000\
-# &hour=14&day=22&month=3&day_of_week=6"
-#
-# Expected: 0  (Hold)
-#        or 1  (Buy)
-#        or 2  (Sell)
-
-
-# ── 5. Predict — missing features (server defaults them to 0, still returns) 
-curl "http://localhost:5000/predict?open=3024.50&close=3026.40"
-
-# Expected: 0  (neutral — missing features logged on server side)
-
-
-# ── 6. Predict — invalid feature value (bad data) ────────────────────────
-curl "http://localhost:5000/predict?open=INVALID&close=3026.40"
-
-# Expected: 0  (neutral — error caught, logged server side)
-
-
-# ── 7. Predict — no features at all (total fallback) ─────────────────────
-curl "http://localhost:5000/predict"
-
-# Expected: 0  (neutral)
-
-
-
-
-
-
-"""

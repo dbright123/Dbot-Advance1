@@ -3521,3 +3521,166 @@ def evaluate_labels(
     net = gross - total_switch_cost
 
     return gross, total_switch_cost, net
+
+"""
+label_xauusd.py
+Label XAUUSD OHLCV data into 0=hold, 1=buy, 2=sell.
+"""
+
+import pandas as pd
+import numpy as np
+
+# =========================================================
+# 1. LOAD DATA  (only base OHLCV — lags are not needed here)
+# =========================================================
+def load_data(path: str) -> pd.DataFrame:
+    df = pd.read_csv(path)
+    base = df[['time', 'open', 'high', 'low', 'close', 'volume']].copy()
+    base['time'] = pd.to_datetime(base['time'], unit='s', utc=True)
+    base = base.sort_values('time').drop_duplicates('time').reset_index(drop=True)
+    return base
+
+
+# =========================================================
+# 2. ATR HELPER (used by methods A and B)
+# =========================================================
+def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    h, l, c = df['high'], df['low'], df['close']
+    pc = c.shift()
+    tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+    return tr.rolling(period, min_periods=period).mean()
+
+
+# =========================================================
+# 3. METHOD A — TRIPLE BARRIER  (recommended for ML)
+#    For each bar, look forward `horizon` bars.
+#    - If upper barrier (close + k*ATR) hit first  → BUY  (1)
+#    - If lower barrier (close - k*ATR) hit first  → SELL (2)
+#    - Otherwise (or timeout)                      → HOLD (0)
+# =========================================================
+def label_triple_barrier(df: pd.DataFrame,
+                         horizon: int = 10,
+                         atr_period: int = 14,
+                         upper_mult: float = 1.5,
+                         lower_mult: float = 1.5) -> pd.DataFrame:
+    df = df.copy()
+    df['atr'] = compute_atr(df, atr_period)
+
+    n      = len(df)
+    closes = df['close'].values
+    highs  = df['high'].values
+    lows   = df['low'].values
+    atrs   = df['atr'].values
+    labels = np.zeros(n, dtype=np.int8)
+
+    for i in range(n):
+        if i + horizon >= n:
+            labels[i] = 0                      # not enough future data
+            continue
+        a = atrs[i]
+        if np.isnan(a) or a <= 0:
+            continue
+
+        entry = closes[i]
+        up    = entry + upper_mult * a
+        dn    = entry - lower_mult * a
+
+        fut_high = highs[i + 1 : i + 1 + horizon]
+        fut_low  = lows [i + 1 : i + 1 + horizon]
+
+        hit_up = np.where(fut_high >= up)[0]
+        hit_dn = np.where(fut_low  <= dn)[0]
+
+        t_up = hit_up[0] if hit_up.size else None
+        t_dn = hit_dn[0] if hit_dn.size else None
+
+        if t_up is not None and (t_dn is None or t_up <= t_dn):
+            labels[i] = 1                      # BUY
+        elif t_dn is not None and (t_up is None or t_dn < t_up):
+            labels[i] = 2                      # SELL
+        else:
+            labels[i] = 0                      # HOLD
+
+    df['label'] = labels
+    return df
+
+
+# =========================================================
+# 4. METHOD B — FUTURE RETURN VS ATR THRESHOLD (vectorized+loop)
+#    Simple, stable, no look-ahead bias
+# =========================================================
+def label_future_return(df: pd.DataFrame,
+                        horizon: int = 5,
+                        atr_period: int = 14,
+                        atr_mult: float = 1.0) -> pd.DataFrame:
+    df = df.copy()
+    df['atr'] = compute_atr(df, atr_period)
+
+    n      = len(df)
+    closes = df['close'].values
+    atrs   = df['atr'].values
+    labels = np.zeros(n, dtype=np.int8)
+
+    for i in range(n):
+        if i + horizon >= n or np.isnan(atrs[i]) or atrs[i] <= 0:
+            continue
+        diff = closes[i + horizon] - closes[i]
+        thr  = atr_mult * atrs[i]
+        if diff >  thr:
+            labels[i] = 1
+        elif diff < -thr:
+            labels[i] = 2
+
+    df['label'] = labels
+    return df
+
+
+# =========================================================
+# 5. METHOD C — ZIGZAG / PEAK-VALLEY HINDSIGHT ("perfect" for backtest)
+#    Walks forward, records swing pivots with a % reversal threshold,
+#    then paints the whole leg between pivots.
+#    ⚠ Uses future information → NOT usable as a live target.
+# =========================================================
+def label_zigzag(df: pd.DataFrame, threshold_pct: float = 0.5) -> pd.DataFrame:
+    df = df.copy()
+    n = len(df)
+    highs  = df['high'].values
+    lows   = df['low'].values
+    closes = df['close'].values
+
+    pivots      = []          # list of (index, 'H'|'L')
+    last_type   = None
+    last_price  = closes[0]
+    last_idx    = 0
+
+    for i in range(1, n):
+        if last_type is None or last_type == 'L':
+            # currently searching for a HIGH
+            if highs[i] > last_price:
+                last_price, last_idx = highs[i], i
+            # reversal DOWN by threshold
+            if (last_price - lows[i]) / last_price * 100 >= threshold_pct:
+                pivots.append((last_idx, 'H'))
+                last_type, last_price, last_idx = 'H', lows[i], i
+        else:
+            # currently searching for a LOW
+            if lows[i] < last_price:
+                last_price, last_idx = lows[i], i
+            # reversal UP by threshold
+            if (highs[i] - last_price) / last_price * 100 >= threshold_pct:
+                pivots.append((last_idx, 'L'))
+                last_type, last_price, last_idx = 'L', highs[i], i
+
+    labels = np.zeros(n, dtype=np.int8)
+    for k in range(len(pivots) - 1):
+        i,  t  = pivots[k]
+        ni, nt = pivots[k + 1]
+        if t == 'L' and nt == 'H':        # up-leg
+            labels[i:ni + 1] = 1
+        elif t == 'H' and nt == 'L':      # down-leg
+            labels[i:ni + 1] = 2
+
+    df['label'] = labels
+    return df
+
+
