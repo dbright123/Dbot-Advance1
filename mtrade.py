@@ -1,5 +1,6 @@
 # mds2.py — dual-timeframe server (H1 trend + M5 entry)
 import argparse
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -7,12 +8,14 @@ from collections import Counter
 
 import numpy as np
 import pandas as pd
+import requests
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import MetaTrader5 as mt5
 
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import classification_report, accuracy_score
+from sklearn.model_selection import train_test_split
 
 # ─────────────────────────────────────────────
 # CLI
@@ -31,7 +34,7 @@ parser.add_argument("--n_jobs", type=int, default=8)
 parser.add_argument("--cost", type=float, default=0.40, help="Spread+slippage in price units")
 parser.add_argument("--horizon", type=int, default=10,
                     help="Bars to look forward for triple-barrier (same # bars on each TF)")
-parser.add_argument("--min-confidence", type=float, default=0.45,
+parser.add_argument("--min-confidence", type=float, default=0.35,
                     help="Below this max-prob per timeframe, that TF falls back to HOLD")
 args = parser.parse_args()
 
@@ -67,6 +70,20 @@ def _empty_state():
 MODELS = {k: _empty_state() for k in MODEL_KEYS}
 _model_lock = threading.Lock()
 _mt5_lock   = threading.Lock()
+
+CALENDAR_URL = "https://www.mql5.com/en/economic-calendar"
+CALENDAR_REFRESH_SECONDS = 60
+GOLD_RELEVANT_CURRENCIES = {"USD", "EUR", "GBP", "AUD", "JPY", "CNY"}
+UTC_PLUS_ONE = timezone(timedelta(hours=1))
+CALENDAR_VALUE_PATTERN = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
+_calendar_lock = threading.Lock()
+_calendar_cache = {
+    "previous": None,
+    "current": None,
+    "next": None,
+    "updated_at": None,
+    "error": "calendar update pending",
+}
 
 # ─────────────────────────────────────────────
 # Feature engineering (identical to training notebook)
@@ -127,7 +144,7 @@ def label_triple_barrier(df, horizon, up_mult, dn_mult, cost):
 # ─────────────────────────────────────────────
 # MT5 helpers
 # ─────────────────────────────────────────────
-def fetch_rates(symbol, timeframe, count=5000):
+def fetch_rates(symbol, timeframe, count=500000):
     with _mt5_lock:
         rates = mt5.copy_rates_from_pos(symbol, timeframe, 1, count)  # skip forming bar
     if rates is None:
@@ -149,8 +166,8 @@ def add_calendar(df):
 
 def make_model():
     return RandomForestClassifier(
-        n_estimators=400, max_depth=8, min_samples_leaf=20,
-        class_weight="balanced", random_state=42, n_jobs=args.n_jobs,
+        n_estimators=500,
+        class_weight="balanced", random_state=42, n_jobs=args.n_jobs, verbose = 1
     )
 
 # ─────────────────────────────────────────────
@@ -173,10 +190,12 @@ def _run_training(tf_key):
 
         split = int(0.70 * len(df))
         X, y  = df[FEATURE_COLS].values, df["label"].values
-        X_tr, y_tr, X_te, y_te = X[:split], y[:split], X[split:], y[split:]
-
-        print(f"  [{tf_key}] Train dist: {dict(Counter(y_tr))}")
-        print(f"  [{tf_key}] Test  dist: {dict(Counter(y_te))}")
+        #X_tr, y_tr, X_te, y_te = X[:split], y[:split], X[split:], y[split:]
+        X_tr, X_te, y_tr, y_te = train_test_split(
+            X, y, test_size=0.1, random_state=42
+        )
+        print(f"  [{tf_key}] Train dist: {y_tr.shape}")
+        print(f"  [{tf_key}] Test  dist: {y_te.shape}")
 
         model = make_model()
         model.fit(X_tr, y_tr)
@@ -292,6 +311,32 @@ def _predict_tf(tf_key):
             "bar_time": None, "bar_time_str": "—", "error": f"exception:{e}",
         }
 
+def _predict_history_tf(tf_key, count):
+    with _model_lock:
+        st = MODELS[tf_key]
+        model, features = st["model"], st["features"]
+        training_in_progress = st["training"]
+
+    if model is None or features is None:
+        raise RuntimeError(f"{tf_key} model_not_ready")
+
+    warmup_bars = 100
+    bars = fetch_rates(args.symbol, TF_MAP[tf_key], count=count + warmup_bars)
+    bars = bars.sort_values("time").reset_index(drop=True)
+    bars = add_calendar(bars)
+    features_df = engineer_features(bars)
+    valid = features_df.dropna(subset=features).tail(count).reset_index(drop=True)
+    if valid.empty:
+        raise ValueError(f"No usable {tf_key} bars for history prediction")
+
+    probabilities = model.predict_proba(valid[features].values)
+    class_indices = np.argmax(probabilities, axis=1)
+    raw_predictions = model.classes_[class_indices].astype(np.int8)
+    confidence = probabilities[np.arange(len(probabilities)), class_indices]
+    predictions = np.where(confidence >= args.min_confidence,
+                           raw_predictions, 0).astype(np.int8)
+    return valid["time"].to_numpy(dtype=np.int64), predictions, training_in_progress
+
 # ─────────────────────────────────────────────
 # Combined-signal logic (trend filter mode)
 # ─────────────────────────────────────────────
@@ -345,6 +390,184 @@ def _model_info(tf_key):
         "retrain_interval_mins": RETRAIN_INTERVAL[tf_key],
     }
 
+def _clean_calendar_text(value):
+    if value is None:
+        return ""
+    text = str(value).replace("\u200b", "").replace("\xa0", " ")
+    return " ".join(text.split())
+
+def _calendar_number(value):
+    match = CALENDAR_VALUE_PATTERN.search(value.replace(",", ""))
+    return float(match.group(0)) if match else None
+
+def _classify_gold_bias(currency, name, actual, forecast):
+    event_name = name.lower()
+    higher_is_weaker = (
+        "unemployment rate", "unemployment change", "jobless claims",
+        "initial claims", "continuing claims", "unemployment claims",
+        "layoffs",
+    )
+    higher_is_stronger = (
+        "employment", "payroll", "nonfarm", " nfp", "job openings",
+        "jolts", "hourly earnings", "wage", "retail sales", "gdp",
+        "pmi", "purchasing managers", "ism", "consumer price", "cpi",
+        "pce", "inflation", "producer price", "ppi", "industrial production",
+        "durable goods", "housing starts", "building permits",
+        "consumer confidence", "consumer sentiment",
+    )
+    if any(term in event_name for term in higher_is_weaker):
+        higher_is_currency_strength = False
+    elif any(term in event_name for term in higher_is_stronger):
+        higher_is_currency_strength = True
+    else:
+        return "unknown", "event type has no configured interpretation"
+
+    actual_number = _calendar_number(actual)
+    forecast_number = _calendar_number(forecast)
+    if actual_number is None or forecast_number is None:
+        return "unknown", "actual or forecast is unavailable"
+    if actual_number == forecast_number:
+        return "neutral", "actual matched forecast"
+
+    surprise_is_positive = actual_number > forecast_number
+    currency_is_stronger = (surprise_is_positive == higher_is_currency_strength)
+    gold_is_bullish = currency_is_stronger if currency != "USD" else not currency_is_stronger
+    bias = "bullish" if gold_is_bullish else "bearish"
+    return bias, "actual " + ("above" if surprise_is_positive else "below") + " forecast"
+
+def _fetch_gold_calendar():
+    now = datetime.now(timezone.utc)
+    start = (now - timedelta(days=7)).replace(hour=0, minute=0, second=0, microsecond=0)
+    end = (now + timedelta(days=7)).replace(hour=23, minute=59, second=59, microsecond=0)
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36"
+        ),
+        "Referer": CALENDAR_URL,
+        "X-Requested-With": "XMLHttpRequest",
+    }
+
+    with requests.Session() as session:
+        landing = session.get(CALENDAR_URL, headers=headers, timeout=15)
+        landing.raise_for_status()
+        response = session.post(
+            CALENDAR_URL + "/content",
+            data={
+                "date_mode": "0",
+                "from": start.strftime("%Y-%m-%dT%H:%M:%S"),
+                "to": end.strftime("%Y-%m-%dT%H:%M:%S"),
+                "importance": "8",
+                "currencies": "262143",
+            },
+            headers=headers,
+            timeout=20,
+        )
+        response.raise_for_status()
+        source_events = response.json()
+
+    if not isinstance(source_events, list):
+        raise ValueError("MQL5 calendar returned an unexpected response")
+
+    events = []
+    skipped = 0
+    for source in source_events:
+        if not isinstance(source, dict):
+            skipped += 1
+            continue
+        currency = _clean_calendar_text(source.get("CurrencyCode")).upper()
+        if (str(source.get("Importance", "")).lower() != "high"
+                or currency not in GOLD_RELEVANT_CURRENCIES):
+            continue
+        try:
+            release_time = datetime.fromtimestamp(
+                float(source["ReleaseDate"]) / 1000, tz=timezone.utc
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            skipped += 1
+            continue
+
+        local_time = release_time.astimezone(UTC_PLUS_ONE)
+        event_name = _clean_calendar_text(source.get("EventName"))
+        actual = _clean_calendar_text(source.get("ActualValue"))
+        forecast = _clean_calendar_text(source.get("ForecastValue"))
+        gold_bias, bias_reason = _classify_gold_bias(
+            currency, event_name, actual, forecast
+        )
+        events.append({
+            "time_utc": release_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "release_epoch": int(release_time.timestamp()),
+            "date_utc_plus_1": local_time.strftime("%Y-%m-%d"),
+            "time_utc_plus_1": local_time.strftime("%H:%M"),
+            "currency": currency,
+            "name": event_name,
+            "actual": actual,
+            "forecast": forecast,
+            "previous": _clean_calendar_text(source.get("PreviousValue")),
+            "gold_bias": gold_bias,
+            "bias_reason": bias_reason,
+            "_release_time": release_time,
+            "_local_date": local_time.date(),
+        })
+
+    if skipped:
+        print(f"[Calendar] Skipped {skipped} malformed MQL5 calendar entries")
+    events.sort(key=lambda event: event["_release_time"])
+    today = now.astimezone(UTC_PLUS_ONE).date()
+    today_events = [event for event in events if event["_local_date"] == today]
+    upcoming_today = [event for event in today_events if event["_release_time"] >= now]
+    current = upcoming_today[0] if upcoming_today else (
+        today_events[-1] if today_events else None
+    )
+
+    def public_event(event):
+        if event is None:
+            return None
+        return {
+            key: value for key, value in event.items()
+            if key not in {"_release_time", "_local_date"}
+        }
+
+    if current is None:
+        previous_events = [event for event in events if event["_local_date"] < today]
+        next_events = [event for event in events if event["_local_date"] > today]
+        previous = previous_events[-1] if previous_events else None
+        next_event = next_events[0] if next_events else None
+    else:
+        current_index = events.index(current)
+        previous = events[current_index - 1] if current_index > 0 else None
+        next_event = events[current_index + 1] if current_index + 1 < len(events) else None
+
+    return {
+        "previous": public_event(previous),
+        "current": public_event(current),
+        "next": public_event(next_event),
+        "updated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+def _calendar_refresh_loop():
+    while True:
+        try:
+            result = _fetch_gold_calendar()
+            with _calendar_lock:
+                _calendar_cache.update(result)
+                _calendar_cache["error"] = None
+            print("[Calendar] MQL5 high-impact gold events refreshed")
+        except Exception as exc:
+            with _calendar_lock:
+                _calendar_cache["error"] = str(exc)
+            print(f"[Calendar] MQL5 update failed: {exc}")
+        time.sleep(CALENDAR_REFRESH_SECONDS)
+
+@app.route("/economic-calendar", methods=["GET"])
+def economic_calendar():
+    with _calendar_lock:
+        result = dict(_calendar_cache)
+    result["ok"] = result["updated_at"] is not None
+    result["stale"] = result["ok"] and result["error"] is not None
+    result["currencies"] = sorted(GOLD_RELEVANT_CURRENCIES)
+    return jsonify(result), 200
+
 @app.route("/predict", methods=["GET"])
 def predict_one():
     tf = request.args.get("timeframe", "H1").upper()
@@ -372,6 +595,67 @@ def predict_both():
         "M5": m5,
         "combined": combined,
     }), 200
+
+@app.route("/predict_history", methods=["GET"])
+def predict_history():
+    tf = request.args.get("timeframe", "M5").upper()
+    if tf != "M5":
+        return jsonify({"error": "historical chart predictions are available for M5 only"}), 400
+
+    try:
+        count = int(request.args.get("count", 500))
+    except ValueError:
+        return jsonify({"error": "count must be an integer"}), 400
+    if count < 1 or count > 2000:
+        return jsonify({"error": "count must be between 1 and 2000"}), 400
+
+    try:
+        m5_times, m5_predictions, m5_training = _predict_history_tf("M5", count)
+        h1_count = int(np.ceil(count * 5 / 60)) + 60
+        h1_times, h1_predictions, h1_training = _predict_history_tf("H1", h1_count)
+
+        h1_close_times = h1_times + 60 * 60
+        m5_close_times = m5_times + 5 * 60
+        h1_indices = np.searchsorted(h1_close_times, m5_close_times, side="right") - 1
+
+        signals = []
+        buy_count = sell_count = 0
+        for i, h1_index in enumerate(h1_indices):
+            if h1_index < 0:
+                continue
+            m5_prediction = int(m5_predictions[i])
+            h1_prediction = int(h1_predictions[h1_index])
+            signal = m5_prediction if m5_prediction == h1_prediction else 0
+            if signal == 1:
+                buy_count += 1
+            elif signal == 2:
+                sell_count += 1
+            if signal:
+                signals.append({"time": int(m5_times[i]), "signal": signal})
+
+        return jsonify({
+            "symbol": args.symbol,
+            "timeframe": "M5",
+            "requested_bars": count,
+            "evaluated_bars": len(m5_times),
+            "buy_count": buy_count,
+            "sell_count": sell_count,
+            "training_in_progress": {
+                "H1": h1_training,
+                "M5": m5_training,
+            },
+            "model_info": {
+                "H1": _model_info("H1"),
+                "M5": _model_info("M5"),
+            },
+            "signals": signals,
+        }), 200
+    except (ValueError, RuntimeError) as exc:
+        return jsonify({"error": str(exc)}), 503
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": f"history_prediction_failed:{exc}"}), 500
 
 @app.route("/training/status", methods=["GET"])
 def training_status():
@@ -447,6 +731,11 @@ if __name__ == "__main__":
         t = threading.Thread(target=_schedule_tf, args=(tf,),
                              daemon=True, name=f"Trainer-{tf}")
         t.start()
+
+    calendar_thread = threading.Thread(
+        target=_calendar_refresh_loop, daemon=True, name="EconomicCalendar"
+    )
+    calendar_thread.start()
 
     app.run(host="0.0.0.0", port=args.port, debug=False)
 
