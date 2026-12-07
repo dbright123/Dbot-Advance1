@@ -1,6 +1,7 @@
-# mtrade.py — M5 prediction server
+# mtrade.py — M15 prediction server
 import argparse
 import re
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -16,41 +17,50 @@ import MetaTrader5 as mt5
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import classification_report, accuracy_score
 from sklearn.model_selection import train_test_split
+from extra_function import RobustPriceLabelerV3
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 # ─────────────────────────────────────────────
 # CLI
 # ─────────────────────────────────────────────
-parser = argparse.ArgumentParser(description="M5 ML prediction server")
+parser = argparse.ArgumentParser(description="M15 ML prediction server")
 parser.add_argument("--terminal", default=r"C:\Program Files\MetaTrader 5\terminal64.exe")
 parser.add_argument("--symbol", default="XAUUSDc")
 parser.add_argument("--port", type=int, default=3457)
 parser.add_argument("--retrain-interval", type=int, default=120,
-                    help="Minutes between M5 model retrains (default 120)")
-parser.add_argument("--m5-retrain-interval", type=int, default=None,
-                    help="Optional M5 retrain interval override")
+                    help="Minutes between M15 model retrains (default 120)")
+parser.add_argument("--m15-retrain-interval", type=int, default=None,
+                    help="Optional M15 retrain interval override")
 parser.add_argument("--n_jobs", type=int, default=8)
-parser.add_argument("--cost", type=float, default=0.40, help="Spread+slippage in price units")
-parser.add_argument("--horizon", type=int, default=10,
-                    help="M5 bars to look forward for triple-barrier labels")
+parser.add_argument("--n_prev", type=int, default=10,
+                    help="Previous M15 bars used for raw OHLCV features (default: 10)")
 args = parser.parse_args()
+if args.n_prev < 1:
+    parser.error("--n_prev must be at least 1")
 
 RETRAIN_INTERVAL = {
-    "M5": args.m5_retrain_interval or args.retrain_interval,
+    "M15": args.m15_retrain_interval or args.retrain_interval,
 }
 
 app = Flask(__name__)
 CORS(app)
 
-MODEL_KEYS = ["M5"]
-TF_MAP = {"M5": mt5.TIMEFRAME_M5}
+MODEL_KEYS = ["M15"]
+TF_MAP = {"M15": mt5.TIMEFRAME_M15}
 
-FEATURE_COLS = [
-    "ret1", "ret3", "ret5", "ret10",
-    "atr_pct", "vol_of_vol",
-    "dist20", "dist50", "rsi",
-    "vol_ratio", "body", "up_wick", "dn_wick",
-    "hour", "day_of_week",
+PRICE_COLS = ["open", "high", "low", "close", "volume"]
+TIME_COLS = ["hour", "day", "month", "day_of_week", "a_price"]
+INDICATOR_COLS = [
+    "atr", "adx", "ema21", "sma50",
+    "ema21_distance_atr", "sma50_distance_atr",
 ]
+FEATURE_COLS = list(PRICE_COLS)
+for lag in range(1, args.n_prev):
+    FEATURE_COLS.extend(f"{column}_lag{lag}" for column in PRICE_COLS)
+FEATURE_COLS.extend(TIME_COLS)
+FEATURE_COLS.extend(INDICATOR_COLS)
 
 def _empty_state():
     return {
@@ -64,7 +74,7 @@ _model_lock = threading.Lock()
 _mt5_lock   = threading.Lock()
 
 CALENDAR_URL = "https://www.mql5.com/en/economic-calendar"
-CALENDAR_REFRESH_SECONDS = 90
+CALENDAR_REFRESH_SECONDS = 120
 GOLD_RELEVANT_CURRENCIES = {"USD", "EUR", "GBP", "AUD", "JPY", "CNY"}
 UTC_PLUS_ONE = timezone(timedelta(hours=1))
 CALENDAR_VALUE_PATTERN = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
@@ -78,60 +88,40 @@ _calendar_cache = {
 }
 
 # ─────────────────────────────────────────────
-# Feature engineering (identical to training notebook)
+# Raw-price, lagged, and trend/volatility features
 # ─────────────────────────────────────────────
 def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     f = df.copy()
-    h, l, c = f["high"], f["low"], f["close"]
+    f = add_calendar(f)
+    f["a_price"] = (f["open"] + f["close"] + f["high"] + f["low"]) / 4.0
 
-    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
-    f["atr"] = tr.rolling(14, min_periods=14).mean()
+    previous_close = f["close"].shift()
+    true_range = pd.concat([
+        f["high"] - f["low"],
+        (f["high"] - previous_close).abs(),
+        (f["low"] - previous_close).abs(),
+    ], axis=1).max(axis=1)
+    f["atr"] = true_range.rolling(14, min_periods=14).mean()
 
-    f["sma20"] = c.rolling(20).mean()
-    f["sma50"] = c.rolling(50).mean()
-    f["dist20"] = (c - f["sma20"]) / f["atr"]
-    f["dist50"] = (c - f["sma50"]) / f["atr"]
+    up_move = f["high"].diff()
+    down_move = -f["low"].diff()
+    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
+    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
+    plus_di = 100.0 * plus_dm.rolling(14, min_periods=14).mean() / f["atr"]
+    minus_di = 100.0 * minus_dm.rolling(14, min_periods=14).mean() / f["atr"]
+    directional_sum = (plus_di + minus_di).replace(0, np.nan)
+    dx = 100.0 * (plus_di - minus_di).abs() / directional_sum
+    f["adx"] = dx.rolling(14, min_periods=14).mean()
 
-    d  = c.diff()
-    up = d.clip(lower=0).rolling(14).mean()
-    dn = (-d.clip(upper=0)).rolling(14).mean()
-    f["rsi"] = 100 - 100 / (1 + up / (dn + 1e-9))
+    f["ema21"] = f["close"].ewm(span=21, adjust=False).mean()
+    f["sma50"] = f["close"].rolling(50, min_periods=50).mean()
+    f["ema21_distance_atr"] = (f["close"] - f["ema21"]) / f["atr"]
+    f["sma50_distance_atr"] = (f["close"] - f["sma50"]) / f["atr"]
 
-    f["vol_ratio"]  = f["volume"] / f["volume"].rolling(20).mean()
-    f["atr_pct"]    = f["atr"] / c
-    f["vol_of_vol"] = f["atr_pct"] / f["atr_pct"].rolling(50).mean()
-
-    rng = (h - l).replace(0, np.nan)
-    body_top = c.where(c > f["open"], f["open"])
-    body_bot = c.where(c < f["open"], f["open"])
-    f["body"]    = (c - f["open"]).abs() / rng
-    f["up_wick"] = (h - body_top) / rng
-    f["dn_wick"] = (body_bot - l) / rng
-
-    for k in (1, 3, 5, 10):
-        f[f"ret{k}"] = c.pct_change(k)
+    for lag in range(1, args.n_prev):
+        for column in PRICE_COLS:
+            f[f"{column}_lag{lag}"] = f[column].shift(lag)
     return f
-
-def label_triple_barrier(df, horizon, up_mult, dn_mult, cost):
-    df = df.copy()
-    n = len(df)
-    closes, highs, lows, atrs = df["close"].values, df["high"].values, df["low"].values, df["atr"].values
-    labels = np.zeros(n, dtype=np.int8)
-    for i in range(n):
-        if i + horizon >= n: continue
-        a = atrs[i]
-        if not np.isfinite(a) or a <= 0: continue
-        entry = closes[i]
-        up, dn = entry + up_mult * a + cost, entry - dn_mult * a - cost
-        fh = highs[i + 1 : i + 1 + horizon]
-        fl = lows [i + 1 : i + 1 + horizon]
-        hu = np.where(fh >= up)[0]; hd = np.where(fl <= dn)[0]
-        tu = hu[0] if hu.size else None
-        td = hd[0] if hd.size else None
-        if   tu is not None and (td is None or tu <= td): labels[i] = 1
-        elif td is not None and (tu is None or td < tu): labels[i] = 2
-    df["label"] = labels
-    return df
 
 # ─────────────────────────────────────────────
 # MT5 helpers
@@ -171,11 +161,21 @@ def _run_training(tf_key):
     try:
         df = fetch_rates(args.symbol, TF_MAP[tf_key], count=5000000)
         df = df.sort_values("time").reset_index(drop=True)
-        df = add_calendar(df)
         df = engineer_features(df)
-        df = label_triple_barrier(df, args.horizon, 1.5, 1.5, args.cost)
-        df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=FEATURE_COLS + ["label"])
-        df = df.iloc[:-args.horizon].reset_index(drop=True)
+        labeler = RobustPriceLabelerV3(
+            atr_period=14,
+            zigzag_atr_mult=0.5,
+            hold_bars=1,
+            min_streak=1,
+            target_hold_pct=0.3,
+        )
+        df = labeler.label(df)
+        label_counts = Counter(df["label"].to_numpy())
+        print(f"  [{tf_key}] Labels: HOLD={label_counts.get(0, 0)}, "
+              f"BUY={label_counts.get(1, 0)}, SELL={label_counts.get(2, 0)}")
+        df = df.replace([np.inf, -np.inf], np.nan).dropna(
+            subset=FEATURE_COLS + ["label"]
+        )
 
         if len(df) < 500:
             raise ValueError(f"Only {len(df)} usable rows — cannot train {tf_key}")
@@ -252,9 +252,9 @@ def _predict_tf(tf_key):
         }
 
     try:
-        bars = fetch_rates(args.symbol, TF_MAP[tf_key], count=200)
+        bars = fetch_rates(args.symbol, TF_MAP[tf_key],
+                           count=max(200, args.n_prev))
         bars = bars.sort_values("time").reset_index(drop=True)
-        bars = add_calendar(bars)
         feats_df = engineer_features(bars)
         last = feats_df.iloc[[-1]]
 
@@ -307,10 +307,9 @@ def _predict_history_tf(tf_key, count):
     if model is None or features is None:
         raise RuntimeError(f"{tf_key} model_not_ready")
 
-    warmup_bars = 100
+    warmup_bars = max(100, args.n_prev - 1)
     bars = fetch_rates(args.symbol, TF_MAP[tf_key], count=count + warmup_bars)
     bars = bars.sort_values("time").reset_index(drop=True)
-    bars = add_calendar(bars)
     features_df = engineer_features(bars)
     valid = features_df.dropna(subset=features).tail(count).reset_index(drop=True)
     if valid.empty:
@@ -522,7 +521,7 @@ def economic_calendar():
 
 @app.route("/predict", methods=["GET"])
 def predict_one():
-    tf = request.args.get("timeframe", "M5").upper()
+    tf = request.args.get("timeframe", "M15").upper()
     if tf not in MODELS:
         return jsonify({"error": f"unknown timeframe {tf}"}), 400
     r = _predict_tf(tf)
@@ -533,9 +532,9 @@ def predict_one():
 
 @app.route("/predict_history", methods=["GET"])
 def predict_history():
-    tf = request.args.get("timeframe", "M5").upper()
-    if tf != "M5":
-        return jsonify({"error": "historical chart predictions are available for M5 only"}), 400
+    tf = request.args.get("timeframe", "M15").upper()
+    if tf != "M15":
+        return jsonify({"error": "historical chart predictions are available for M15 only"}), 400
 
     try:
         count = int(request.args.get("count", 500))
@@ -545,14 +544,14 @@ def predict_history():
         return jsonify({"error": "count must be between 1 and 2000"}), 400
 
     try:
-        m5_times, m5_predictions, m5_confidence, m5_training = (
-            _predict_history_tf("M5", count)
+        m15_times, m15_predictions, m15_confidence, m15_training = (
+            _predict_history_tf("M15", count)
         )
 
         signals = []
         buy_count = sell_count = 0
         for bar_time, prediction, confidence in zip(
-                m5_times, m5_predictions, m5_confidence):
+                m15_times, m15_predictions, m15_confidence):
             signal = int(prediction)
             if signal == 1:
                 buy_count += 1
@@ -567,13 +566,13 @@ def predict_history():
 
         return jsonify({
             "symbol": args.symbol,
-            "timeframe": "M5",
+            "timeframe": "M15",
             "requested_bars": count,
-            "evaluated_bars": len(m5_times),
+            "evaluated_bars": len(m15_times),
             "buy_count": buy_count,
             "sell_count": sell_count,
-            "training_in_progress": {"M5": m5_training},
-            "model_info": {"M5": _model_info("M5")},
+            "training_in_progress": {"M15": m15_training},
+            "model_info": {"M15": _model_info("M15")},
             "signals": signals,
         }), 200
     except (ValueError, RuntimeError) as exc:
@@ -638,15 +637,15 @@ def model_info():
 
 @app.route("/test", methods=["GET"])
 def test():
-    return "M5 prediction server running.", 200
+    return "M15 prediction server running.", 200
 
 # ─────────────────────────────────────────────
 # Main
 # ─────────────────────────────────────────────
 if __name__ == "__main__":
     print("=" * 60)
-    print(f"  M5 ML Server — {args.symbol}")
-    print(f"  M5 retrain interval: {RETRAIN_INTERVAL['M5']} min")
+    print(f"  M15 ML Server — {args.symbol}")
+    print(f"  M15 retrain interval: {RETRAIN_INTERVAL['M15']} min")
     print("=" * 60)
     init_mt5()
 
@@ -663,5 +662,5 @@ if __name__ == "__main__":
     app.run(host="0.0.0.0", port=args.port, debug=False)
 
     # Quick test:
-    #   curl "http://127.0.0.1:3457/predict?timeframe=M5"
+    #   curl "http://127.0.0.1:3457/predict?timeframe=M15"
     #   curl "http://127.0.0.1:3457/training/status"
