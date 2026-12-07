@@ -1,4 +1,4 @@
-# mds2.py — dual-timeframe server (H1 trend + M5 entry)
+# mtrade.py — M5 prediction server
 import argparse
 import re
 import threading
@@ -20,35 +20,29 @@ from sklearn.model_selection import train_test_split
 # ─────────────────────────────────────────────
 # CLI
 # ─────────────────────────────────────────────
-parser = argparse.ArgumentParser(description="Dual-TF ML prediction server (H1 trend + M5 entry)")
+parser = argparse.ArgumentParser(description="M5 ML prediction server")
 parser.add_argument("--terminal", default=r"C:\Program Files\MetaTrader 5\terminal64.exe")
 parser.add_argument("--symbol", default="XAUUSDc")
 parser.add_argument("--port", type=int, default=3457)
 parser.add_argument("--retrain-interval", type=int, default=120,
-                    help="Minutes between retrains for BOTH timeframes (default 120)")
-parser.add_argument("--h1-retrain-interval", type=int, default=None,
-                    help="Optional H1-only override for retrain interval")
+                    help="Minutes between M5 model retrains (default 120)")
 parser.add_argument("--m5-retrain-interval", type=int, default=None,
-                    help="Optional M5-only override for retrain interval")
+                    help="Optional M5 retrain interval override")
 parser.add_argument("--n_jobs", type=int, default=8)
 parser.add_argument("--cost", type=float, default=0.40, help="Spread+slippage in price units")
 parser.add_argument("--horizon", type=int, default=10,
-                    help="Bars to look forward for triple-barrier (same # bars on each TF)")
-parser.add_argument("--min-confidence", type=float, default=0.35,
-                    help="Below this max-prob per timeframe, that TF falls back to HOLD")
+                    help="M5 bars to look forward for triple-barrier labels")
 args = parser.parse_args()
 
-# Per-TF retrain interval resolution
 RETRAIN_INTERVAL = {
-    "H1": args.h1_retrain_interval or args.retrain_interval,
     "M5": args.m5_retrain_interval or args.retrain_interval,
 }
 
 app = Flask(__name__)
 CORS(app)
 
-MODEL_KEYS = ["H1", "M5"]
-TF_MAP = {"H1": mt5.TIMEFRAME_H1, "M5": mt5.TIMEFRAME_M5}
+MODEL_KEYS = ["M5"]
+TF_MAP = {"M5": mt5.TIMEFRAME_M5}
 
 FEATURE_COLS = [
     "ret1", "ret3", "ret5", "ret10",
@@ -57,8 +51,6 @@ FEATURE_COLS = [
     "vol_ratio", "body", "up_wick", "dn_wick",
     "hour", "day_of_week",
 ]
-
-PRED_NAME = {0: "HOLD", 1: "BUY", 2: "SELL"}
 
 def _empty_state():
     return {
@@ -72,7 +64,7 @@ _model_lock = threading.Lock()
 _mt5_lock   = threading.Lock()
 
 CALENDAR_URL = "https://www.mql5.com/en/economic-calendar"
-CALENDAR_REFRESH_SECONDS = 60
+CALENDAR_REFRESH_SECONDS = 90
 GOLD_RELEVANT_CURRENCIES = {"USD", "EUR", "GBP", "AUD", "JPY", "CNY"}
 UTC_PLUS_ONE = timezone(timedelta(hours=1))
 CALENDAR_VALUE_PATTERN = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
@@ -177,7 +169,7 @@ def _run_training(tf_key):
     st = MODELS[tf_key]
     print(f"\n[{datetime.now():%H:%M:%S}] ── Training {tf_key} ──")
     try:
-        df = fetch_rates(args.symbol, TF_MAP[tf_key], count=500_000)
+        df = fetch_rates(args.symbol, TF_MAP[tf_key], count=5000000)
         df = df.sort_values("time").reset_index(drop=True)
         df = add_calendar(df)
         df = engineer_features(df)
@@ -254,7 +246,7 @@ def _predict_tf(tf_key):
         return {
             "ready": False, "prediction": 0, "raw_argmax": 0,
             "probabilities": {"hold": 1.0, "buy": 0.0, "sell": 0.0},
-            "confidence": 1.0, "threshold_met": True,
+            "confidence": 0.0,
             "training_in_progress": training_in_progress,
             "bar_time": None, "bar_time_str": "—", "error": "model_not_ready",
         }
@@ -271,7 +263,7 @@ def _predict_tf(tf_key):
             return {
                 "ready": True, "prediction": 0, "raw_argmax": 0,
                 "probabilities": {"hold": 1.0, "buy": 0.0, "sell": 0.0},
-                "confidence": 1.0, "threshold_met": True,
+                "confidence": 0.0,
                 "training_in_progress": training_in_progress,
                 "bar_time": int(bars["time"].iloc[-1]),
                 "bar_time_str": datetime.fromtimestamp(int(bars["time"].iloc[-1]),
@@ -285,16 +277,11 @@ def _predict_tf(tf_key):
         raw = max(pm.items(), key=lambda kv: kv[1])[0]
         conf = max(ph, pb, ps)
 
-        if conf < args.min_confidence:
-            final, met = 0, False
-        else:
-            final, met = raw, True
-
         bt = int(bars["time"].iloc[-1])
         return {
-            "ready": True, "prediction": final, "raw_argmax": raw,
+            "ready": True, "prediction": raw, "raw_argmax": raw,
             "probabilities": {"hold": round(ph, 4), "buy": round(pb, 4), "sell": round(ps, 4)},
-            "confidence": round(conf, 4), "threshold_met": met,
+            "confidence": float(conf),
             "training_in_progress": training_in_progress,
             "bar_time": bt,
             "bar_time_str": datetime.fromtimestamp(bt, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
@@ -306,7 +293,7 @@ def _predict_tf(tf_key):
         return {
             "ready": False, "prediction": 0, "raw_argmax": 0,
             "probabilities": {"hold": 1.0, "buy": 0.0, "sell": 0.0},
-            "confidence": 1.0, "threshold_met": True,
+            "confidence": 0.0,
             "training_in_progress": training_in_progress,
             "bar_time": None, "bar_time_str": "—", "error": f"exception:{e}",
         }
@@ -333,43 +320,8 @@ def _predict_history_tf(tf_key, count):
     class_indices = np.argmax(probabilities, axis=1)
     raw_predictions = model.classes_[class_indices].astype(np.int8)
     confidence = probabilities[np.arange(len(probabilities)), class_indices]
-    predictions = np.where(confidence >= args.min_confidence,
-                           raw_predictions, 0).astype(np.int8)
-    return valid["time"].to_numpy(dtype=np.int64), predictions, training_in_progress
-
-# ─────────────────────────────────────────────
-# Combined-signal logic (trend filter mode)
-# ─────────────────────────────────────────────
-def combine_signals(h1, m5):
-    """
-    STRICT trend-filter:
-      signal=1 LONG  only when H1=BUT AND M5=BUY  (both post-gate)
-      signal=2 SHORT only when H1=SELL AND M5=SELL
-      otherwise signal=0 (no NEW entry — EA decides whether to keep or close)
-    """
-    h1p = h1["prediction"]; m5p = m5["prediction"]
-    trend_lbl = PRED_NAME.get(h1p, "?")
-    entry_lbl = PRED_NAME.get(m5p, "?")
-
-    if h1p == 1 and m5p == 1:
-        return {"trend": h1p, "entry": m5p, "signal": 1,
-                "trend_label": trend_lbl, "entry_label": entry_lbl,
-                "signal_label": "LONG",
-                "reason": f"H1={trend_lbl} + M5={entry_lbl} → LONG"}
-    if h1p == 2 and m5p == 2:
-        return {"trend": h1p, "entry": m5p, "signal": 2,
-                "trend_label": trend_lbl, "entry_label": entry_lbl,
-                "signal_label": "SHORT",
-                "reason": f"H1={trend_lbl} + M5={entry_lbl} → SHORT"}
-    if h1p == 0 and m5p == 0:
-        return {"trend": h1p, "entry": m5p, "signal": 0,
-                "trend_label": trend_lbl, "entry_label": entry_lbl,
-                "signal_label": "HOLD",
-                "reason": "H1=HOLD + M5=HOLD → HOLD"}
-    return {"trend": h1p, "entry": m5p, "signal": 0,
-            "trend_label": trend_lbl, "entry_label": entry_lbl,
-            "signal_label": "HOLD",
-            "reason": f"H1={trend_lbl} vs M5={entry_lbl} → mismatch → HOLD"}
+    return (valid["time"].to_numpy(dtype=np.int64), raw_predictions,
+            confidence, training_in_progress)
 
 # ─────────────────────────────────────────────
 # Endpoints
@@ -570,31 +522,14 @@ def economic_calendar():
 
 @app.route("/predict", methods=["GET"])
 def predict_one():
-    tf = request.args.get("timeframe", "H1").upper()
+    tf = request.args.get("timeframe", "M5").upper()
     if tf not in MODELS:
         return jsonify({"error": f"unknown timeframe {tf}"}), 400
     r = _predict_tf(tf)
     r["timeframe"] = tf
     r["symbol"]    = args.symbol
-    r["min_confidence"] = args.min_confidence
     r["model_info"] = _model_info(tf)
     return jsonify(r), 200
-
-@app.route("/predict_both", methods=["GET"])
-def predict_both():
-    h1 = _predict_tf("H1")
-    m5 = _predict_tf("M5")
-    h1["model_info"] = _model_info("H1")
-    m5["model_info"] = _model_info("M5")
-    combined = combine_signals(h1, m5)
-    return jsonify({
-        "symbol": args.symbol,
-        "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "min_confidence": args.min_confidence,
-        "H1": h1,
-        "M5": m5,
-        "combined": combined,
-    }), 200
 
 @app.route("/predict_history", methods=["GET"])
 def predict_history():
@@ -610,28 +545,25 @@ def predict_history():
         return jsonify({"error": "count must be between 1 and 2000"}), 400
 
     try:
-        m5_times, m5_predictions, m5_training = _predict_history_tf("M5", count)
-        h1_count = int(np.ceil(count * 5 / 60)) + 60
-        h1_times, h1_predictions, h1_training = _predict_history_tf("H1", h1_count)
-
-        h1_close_times = h1_times + 60 * 60
-        m5_close_times = m5_times + 5 * 60
-        h1_indices = np.searchsorted(h1_close_times, m5_close_times, side="right") - 1
+        m5_times, m5_predictions, m5_confidence, m5_training = (
+            _predict_history_tf("M5", count)
+        )
 
         signals = []
         buy_count = sell_count = 0
-        for i, h1_index in enumerate(h1_indices):
-            if h1_index < 0:
-                continue
-            m5_prediction = int(m5_predictions[i])
-            h1_prediction = int(h1_predictions[h1_index])
-            signal = m5_prediction if m5_prediction == h1_prediction else 0
+        for bar_time, prediction, confidence in zip(
+                m5_times, m5_predictions, m5_confidence):
+            signal = int(prediction)
             if signal == 1:
                 buy_count += 1
             elif signal == 2:
                 sell_count += 1
             if signal:
-                signals.append({"time": int(m5_times[i]), "signal": signal})
+                signals.append({
+                    "time": int(bar_time),
+                    "signal": signal,
+                    "confidence": float(confidence),
+                })
 
         return jsonify({
             "symbol": args.symbol,
@@ -640,14 +572,8 @@ def predict_history():
             "evaluated_bars": len(m5_times),
             "buy_count": buy_count,
             "sell_count": sell_count,
-            "training_in_progress": {
-                "H1": h1_training,
-                "M5": m5_training,
-            },
-            "model_info": {
-                "H1": _model_info("H1"),
-                "M5": _model_info("M5"),
-            },
+            "training_in_progress": {"M5": m5_training},
+            "model_info": {"M5": _model_info("M5")},
             "signals": signals,
         }), 200
     except (ValueError, RuntimeError) as exc:
@@ -682,7 +608,6 @@ def training_status():
             }
     return jsonify({
         "default_retrain_interval_mins": args.retrain_interval,
-        "min_confidence": args.min_confidence,
         "models": out,
     }), 200
 
@@ -713,17 +638,15 @@ def model_info():
 
 @app.route("/test", methods=["GET"])
 def test():
-    return "Dual-TF server running (H1 trend + M5 entry).", 200
+    return "M5 prediction server running.", 200
 
 # ─────────────────────────────────────────────
 # Main
 # ─────────────────────────────────────────────
 if __name__ == "__main__":
     print("=" * 60)
-    print(f"  Dual-TF ML Server — {args.symbol}")
-    print(f"  H1 retrain interval: {RETRAIN_INTERVAL['H1']} min")
+    print(f"  M5 ML Server — {args.symbol}")
     print(f"  M5 retrain interval: {RETRAIN_INTERVAL['M5']} min")
-    print(f"  Min confidence per TF: {args.min_confidence}")
     print("=" * 60)
     init_mt5()
 
@@ -740,5 +663,5 @@ if __name__ == "__main__":
     app.run(host="0.0.0.0", port=args.port, debug=False)
 
     # Quick test:
-    #   curl "http://127.0.0.1:3457/predict_both"
+    #   curl "http://127.0.0.1:3457/predict?timeframe=M5"
     #   curl "http://127.0.0.1:3457/training/status"
