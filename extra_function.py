@@ -24,7 +24,7 @@ def engineer_features(df):
     # Extract hour (0-23)
     df['hour'] = df['time'].dt.hour
     df["minute"] = df['time'].dt.minute
-    df['day_of_week'] = df['time'].dt.day_of_week
+    df['day_of_week'] = (df['time'].dt.day_of_week) % 7
 
     df['a_price'] = (df['open'] + df['close'] + df['high'] + df['low'])/4
     #df['hl_price'] = (df['high'] + df['low'])/2

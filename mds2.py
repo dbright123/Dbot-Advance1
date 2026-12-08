@@ -37,7 +37,7 @@ print("MetaTrader5 package author: ", mt5.__author__)
 print("MetaTrader5 package version: ", mt5.__version__)
 
 main_col = ['open', 'high', 'low', 'close', 'volume']
-time_col = ['hour', 'day', 'month', 'day_of_week', 'a_price']
+time_col = ['hour', 'day']
 
 n = args.n_prev
 
@@ -69,7 +69,7 @@ _mt5_lock   = threading.Lock()
 # ─────────────────────────────────────────────
 # MT5 helpers
 # ─────────────────────────────────────────────
-def fetch_rates(symbol, timeframe, count=5000000):
+def fetch_rates(symbol, timeframe, count=400000):
     with _mt5_lock:
         rates = mt5.copy_rates_from_pos(symbol, timeframe, 1, count)
     if rates is None:
@@ -101,15 +101,13 @@ def build_lagged_data(symbol, timeframe, n_prev=args.n_prev):
 
 def add_calendar(df):
     t = pd.to_datetime(df["time"], unit="s", errors="coerce")
-    df["month"]       = t.dt.month
     df["day"]         = t.dt.day
     df["hour"]        = t.dt.hour
-    df["day_of_week"] = t.dt.dayofweek
     return df
 
 def make_model():
     # Hardcoded to RandomForest
-    return RandomForestClassifier(n_estimators=700, class_weight="balanced",
+    return RandomForestClassifier(n_estimators=500, class_weight="balanced",
                                   random_state=42, n_jobs=args.n_jobs, verbose= 1)
 
 # ─────────────────────────────────────────────
@@ -122,9 +120,6 @@ def _run_training(tf_key):
         df = build_lagged_data(args.symbol, TF_MAP[tf_key], n_prev=args.n_prev)
         df = add_calendar(df)
         
-        # Calculate a_price explicitly to match FEATURE_NAMES
-        df["a_price"] = (df["open"] + df["close"] + df["high"] + df["low"]) / 4.0
-
         labeler = RobustPriceLabelerV3(
             atr_period=14, zigzag_atr_mult=0.5,
             hold_bars=1, min_streak=1, target_hold_pct=0.3,
@@ -288,6 +283,37 @@ def model_info():
             }
     return jsonify({"symbol": args.symbol, "models": out}), 200
 
+@app.route("/feature-importance", methods=["GET"])
+def feature_importance():
+    out = {}
+    with _model_lock:
+        for tf_key in MODEL_KEYS:
+            state = MODELS[tf_key]
+            model = state["model"]
+            features = state["features"]
+            trained_at = state["last_trained"]
+
+            model_info = {
+                "model_ready": model is not None,
+                "last_trained_at": trained_at.strftime("%Y-%m-%d %H:%M:%S") if trained_at else None,
+                "importances": [],
+            }
+            if model is not None and features:
+                values = getattr(model, "feature_importances_", None)
+                if values is None or len(values) != len(features):
+                    model_info["error"] = "Feature importance data does not match the trained feature list."
+                else:
+                    model_info["importances"] = [
+                        {"feature": name, "importance": float(value)}
+                        for name, value in sorted(
+                            zip(features, values),
+                            key=lambda item: item[1],
+                            reverse=True,
+                        )
+                    ]
+            out[tf_key] = model_info
+    return jsonify({"symbol": args.symbol, "models": out}), 200
+
 @app.route("/test", methods=["GET"])
 def test():
     return "Server is running! (H1 + M5 - Raw/RF only)", 200
@@ -313,8 +339,7 @@ if __name__ == "__main__":
     curl http://127.0.0.1:3457/test
     curl http://127.0.0.1:3457/health
     curl http://127.0.0.1:3457/training/status
-    curl -s "http://127.0.0.1:3457/predict?timeframe=H1&open=3645.25&high=3648.10&low=3643.50&close=3647.80&volume=1500&open_lag1=3644.00&high_lag1=3646.00&low_lag1=3642.00&close_lag1=3645.25&volume_lag1=1450&open_lag2=3643.10&high_lag2=3645.00&low_lag2=3641.00&close_lag2=3644.00&volume_lag2=1300&open_lag3=3642.50&high_lag3=3644.00&low_lag3=3640.00&close_lag3=3643.10&volume_lag3=1200&open_lag4=3640.00&high_lag4=3643.00&low_lag4=3638.50&close_lag4=3642.50&volume_lag4=1100&open_lag5=3638.00&high_lag5=3641.00&low_lag5=3636.00&close_lag5=3640.00&volume_lag5=1000&open_lag6=3635.50&high_lag6=3639.00&low_lag6=3634.00&close_lag6=3638.00&volume_lag6=950&open_lag7=3637.00&high_lag7=3638.00&low_lag7=3633.00&close_lag7=3635.50&volume_lag7=900&open_lag8=3639.00&high_lag8=3640.00&low_lag8=3636.00&close_lag8=3637.00&volume_lag8=850&open_lag9=3641.00&high_lag9=3642.00&low_lag9=3638.00&close_lag9=3639.00&volume_lag9=800&hour=14&day=15&month=5&day_of_week=3&a_price=3646.16"
-    curl -s "http://127.0.0.1:3457/predict?timeframe=M5&open=3645.25&high=3648.10&low=3643.50&close=3647.80&volume=150&open_lag1=3644.00&high_lag1=3646.00&low_lag1=3642.00&close_lag1=3645.25&volume_lag1=145&open_lag2=3643.10&high_lag2=3645.00&low_lag2=3641.00&close_lag2=3644.00&volume_lag2=130&open_lag3=3642.50&high_lag3=3644.00&low_lag3=3640.00&close_lag3=3643.10&volume_lag3=120&open_lag4=3640.00&high_lag4=3643.00&low_lag4=3638.50&close_lag4=3642.50&volume_lag4=110&open_lag5=3638.00&high_lag5=3641.00&low_lag5=3636.00&close_lag5=3640.00&volume_lag5=100&open_lag6=3635.50&high_lag6=3639.00&low_lag6=3634.00&close_lag6=3638.00&volume_lag6=95&open_lag7=3637.00&high_lag7=3638.00&low_lag7=3633.00&close_lag7=3635.50&volume_lag7=90&open_lag8=3639.00&high_lag8=3640.00&low_lag8=3636.00&close_lag8=3637.00&volume_lag8=85&open_lag9=3641.00&high_lag9=3642.00&low_lag9=3638.00&close_lag9=3639.00&volume_lag9=80&hour=14&day=15&month=5&day_of_week=3&a_price=3646.16"
+    # Prediction requests include OHLCV lags and hour/day only.
     curl -s "http://127.0.0.1:3457/predict?timeframe=H1&open=3645.25"
     
     """

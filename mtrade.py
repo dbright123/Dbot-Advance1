@@ -51,16 +51,11 @@ MODEL_KEYS = ["M15"]
 TF_MAP = {"M15": mt5.TIMEFRAME_M15}
 
 PRICE_COLS = ["open", "high", "low", "close", "volume"]
-TIME_COLS = ["hour", "day", "month", "day_of_week", "a_price"]
-INDICATOR_COLS = [
-    "atr", "adx", "ema21", "sma50",
-    "ema21_distance_atr", "sma50_distance_atr",
-]
+TIME_COLS = ["hour", "minute", "day", "month", "day_of_week", "a_price"]
 FEATURE_COLS = list(PRICE_COLS)
 for lag in range(1, args.n_prev):
     FEATURE_COLS.extend(f"{column}_lag{lag}" for column in PRICE_COLS)
 FEATURE_COLS.extend(TIME_COLS)
-FEATURE_COLS.extend(INDICATOR_COLS)
 
 def _empty_state():
     return {
@@ -88,35 +83,12 @@ _calendar_cache = {
 }
 
 # ─────────────────────────────────────────────
-# Raw-price, lagged, and trend/volatility features
+# Raw-price, lagged, and time features
 # ─────────────────────────────────────────────
 def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     f = df.copy()
     f = add_calendar(f)
     f["a_price"] = (f["open"] + f["close"] + f["high"] + f["low"]) / 4.0
-
-    previous_close = f["close"].shift()
-    true_range = pd.concat([
-        f["high"] - f["low"],
-        (f["high"] - previous_close).abs(),
-        (f["low"] - previous_close).abs(),
-    ], axis=1).max(axis=1)
-    f["atr"] = true_range.rolling(14, min_periods=14).mean()
-
-    up_move = f["high"].diff()
-    down_move = -f["low"].diff()
-    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
-    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
-    plus_di = 100.0 * plus_dm.rolling(14, min_periods=14).mean() / f["atr"]
-    minus_di = 100.0 * minus_dm.rolling(14, min_periods=14).mean() / f["atr"]
-    directional_sum = (plus_di + minus_di).replace(0, np.nan)
-    dx = 100.0 * (plus_di - minus_di).abs() / directional_sum
-    f["adx"] = dx.rolling(14, min_periods=14).mean()
-
-    f["ema21"] = f["close"].ewm(span=21, adjust=False).mean()
-    f["sma50"] = f["close"].rolling(50, min_periods=50).mean()
-    f["ema21_distance_atr"] = (f["close"] - f["ema21"]) / f["atr"]
-    f["sma50_distance_atr"] = (f["close"] - f["sma50"]) / f["atr"]
 
     for lag in range(1, args.n_prev):
         for column in PRICE_COLS:
@@ -143,7 +115,8 @@ def fetch_rates(symbol, timeframe, count=500000):
 def add_calendar(df):
     t = pd.to_datetime(df["time"], unit="s", errors="coerce")
     df["month"] = t.dt.month; df["day"] = t.dt.day
-    df["hour"]  = t.dt.hour;  df["day_of_week"] = t.dt.dayofweek
+    df["hour"]  = t.dt.hour;  df["minute"] = t.dt.minute
+    df["day_of_week"] = t.dt.dayofweek
     return df
 
 def make_model():
